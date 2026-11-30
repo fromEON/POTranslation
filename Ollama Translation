@@ -1,0 +1,663 @@
+#!/usr/bin/env python3
+"""
+PO File AI Translator
+Translates .po files using a local Ollama model.
+Supports: de, es, fr, ja, ko, ru, zh-Hans, zh-Hant
+
+Fixed: robust line-by-line msgstr replacement that handles
+  - multi-line msgid (continuation lines)
+  - special regex characters in msgid
+  - \\r\\n line endings
+  - msgctxt blocks
+"""
+
+import os
+import re
+import sys
+import time
+import json
+import argparse
+import http.client
+
+# Language name mapping for better prompts
+LANGUAGE_NAMES = {
+    "de": "German",
+    "es": "Spanish",
+    "fr": "French",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "ru": "Russian",
+    "zh-Hans": "Simplified Chinese",
+    "zh-Hant": "Traditional Chinese",
+}
+
+SUPPORTED_LANGUAGES = list(LANGUAGE_NAMES.keys())
+DEFAULT_MODEL = "gemma4:e4b"
+DEFAULT_OLLAMA_URL = "http://localhost:11434"
+
+
+# ---------------------------------------------------------------------------
+# Ollama HTTP helpers (uses http.client directly — more reliable on Windows)
+# ---------------------------------------------------------------------------
+
+def _parse_url(url: str):
+    """Return (host, port) from an http://host:port URL."""
+    url = url.rstrip("/")
+    if url.startswith("http://"):
+        url = url[7:]
+    if ":" in url:
+        host, port_str = url.rsplit(":", 1)
+        return host, int(port_str)
+    return url, 11434
+
+
+def ollama_request(ollama_url: str, path: str, payload: dict | None = None, timeout: int = 120) -> dict:
+    """
+    Make a JSON request to Ollama using http.client.
+    GET if payload is None, POST otherwise.
+    """
+    host, port = _parse_url(ollama_url)
+    body = json.dumps(payload).encode("utf-8") if payload is not None else None
+    method = "POST" if body else "GET"
+
+    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        headers = {"Content-Type": "application/json"} if body else {}
+        conn.request(method, path, body=body, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8")
+        return json.loads(raw)
+    finally:
+        conn.close()
+
+
+def check_ollama(model: str, ollama_url: str) -> None:
+    """Verify Ollama is reachable and the model is available."""
+    try:
+        data = ollama_request(ollama_url, "/api/tags", timeout=10)
+    except Exception as e:
+        print(f"  ✗ Cannot connect to Ollama at {ollama_url}")
+        print(f"    Make sure Ollama is running: ollama serve")
+        print(f"    Error: {e}")
+        sys.exit(1)
+
+    available = [m["name"] for m in data.get("models", [])]
+    base = model.split(":")[0]
+    matched = any(m == model or m.startswith(base) for m in available)
+    if not matched:
+        print(f"  ⚠ Model '{model}' not found in Ollama.")
+        print(f"    Available: {', '.join(available) or '(none)'}")
+        print(f"    Pull it with: ollama pull {model}")
+        sys.exit(1)
+
+    print(f"  ✓ Ollama OK | model: {model}")
+
+
+def ollama_generate(model: str, ollama_url: str, prompt: str) -> str:
+    """
+    Call /api/generate (stream=False).
+    Returns the response string.
+    """
+    # Scale output limit with input length — long source texts need longer translations
+    num_predict = max(512, len(prompt) * 2)
+    payload = {
+        "model": model,
+        "prompt": prompt,
+        "stream": False,
+        "options": {
+            "temperature": 0.2,
+            "num_predict": num_predict,
+        },
+    }
+    try:
+        timeout = max(180, len(prompt) // 10)
+        data = ollama_request(ollama_url, "/api/generate", payload, timeout=timeout)
+        return data.get("response", "").strip()
+    except Exception as e:
+        raise RuntimeError(f"Ollama generate failed: {e}")
+
+
+# ---------------------------------------------------------------------------
+# Untranslatable entry detection
+# ---------------------------------------------------------------------------
+
+# Characters that are language-neutral and need no translation
+_SYMBOLS_ONLY = re.compile(r'^[\d\s\#\*\+\-\=\/\\\|\.\,\:\;\!\?\@\$\%\^\&\(\)\[\]\{\}<>_~`\'"]+$')
+
+def is_untranslatable(text: str) -> bool:
+    """
+    Return True for entries that are identical in every language:
+    pure digits, single symbols, punctuation-only strings, etc.
+    These should be copied verbatim instead of sent to the model.
+    """
+    t = text.strip()
+    if not t:
+        return True
+    # Pure symbol / digit / punctuation — no real word content
+    if _SYMBOLS_ONLY.match(t):
+        return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Translation logic
+# ---------------------------------------------------------------------------
+
+def translate_text(
+    model: str,
+    ollama_url: str,
+    text: str,
+    target_language: str,
+    context_hint: str = "",
+) -> str:
+    lang_name = LANGUAGE_NAMES.get(target_language, target_language)
+    ctx = f"\nContext (source path): {context_hint}" if context_hint else ""
+
+    system_msg = (
+        f"You are a professional video game localizer.\n"
+        f"Translate English game UI text to {lang_name}.\n"
+        f"Rules:\n"
+        f"- Return ONLY the translated text, nothing else.\n"
+        f"- No explanations, no quotes, no markdown, no preamble.\n"
+        f"- Preserve ALL formatting exactly: line breaks, \\r\\n, {{0}}, %s, <color>, etc.\n"
+        f"- Keep tone concise and clear, suitable for a game UI.\n"
+        f"- Do not translate proper nouns or technical terms that should stay in English.\n"
+        f"{ctx}"
+    )
+
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system_msg},
+            {"role": "user", "content": text},
+        ],
+        "stream": False,
+        "options": {
+            "temperature": 0.2,
+            "num_predict": max(512, len(text) * 3),
+        },
+    }
+    try:
+        timeout = max(180, len(text) // 5)
+        data = ollama_request(ollama_url, "/api/chat", payload, timeout=timeout)
+        raw = data.get("message", {}).get("content", "").strip()
+    except Exception as e:
+        raise RuntimeError(f"Ollama chat failed: {e}")
+
+    # Strip accidental preamble the model might add
+    for prefix in (
+        "Translation:",
+        "Translated:",
+        "Result:",
+        f"{lang_name}:",
+        "Answer:",
+        "Output:",
+    ):
+        if raw.lower().startswith(prefix.lower()):
+            raw = raw[len(prefix):].strip()
+
+    # Remove surrounding quotes
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ('"', "'"):
+        raw = raw[1:-1].strip()
+
+    return raw
+
+
+# ---------------------------------------------------------------------------
+# PO file parsing
+# ---------------------------------------------------------------------------
+
+def _unescape_po(value: str) -> str:
+    """Decode PO escape sequences into a plain Python string."""
+    return (
+        value
+        .replace("\\\\", "\x00BACKSLASH\x00")
+        .replace('\\"', '"')
+        .replace("\\n", "\n")
+        .replace("\\r", "\r")
+        .replace("\\t", "\t")
+        .replace("\x00BACKSLASH\x00", "\\")
+    )
+
+
+def _escape_po(value: str) -> str:
+    """Encode a plain Python string back to PO escape sequences."""
+    return (
+        value
+        .replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
+
+
+def _read_po_string(lines: list[str], i: int, keyword: str) -> tuple[str, int]:
+    """
+    Read a (possibly multi-line) PO string starting at lines[i].
+    The first line must start with `keyword` (e.g. "msgid", "msgstr", "msgctxt").
+    Returns (unescaped_value, next_line_index).
+    """
+    m = re.match(r'(?:' + re.escape(keyword) + r')\s+"(.*)"', lines[i])
+    if not m:
+        return "", i + 1
+
+    value = m.group(1)
+    i += 1
+    while i < len(lines):
+        stripped = lines[i].rstrip("\r\n")
+        cm = re.match(r'^"(.*)"$', stripped)
+        if cm:
+            value += cm.group(1)
+            i += 1
+        else:
+            break
+
+    return _unescape_po(value), i
+
+
+def parse_po_entries(content: str) -> list[dict]:
+    """
+    Parse a PO file and return a list of entry dicts:
+      {
+        comments:  [str, ...],
+        msgctxt:   str | None,  # plain (unescaped) value
+        msgid:     str,         # plain (unescaped) value
+        msgstr:    str,         # plain (unescaped) value
+      }
+    Only entries with a non-empty msgid are returned (the header is skipped).
+    """
+    entries = []
+    lines = content.splitlines(keepends=True)
+    i = 0
+    n = len(lines)
+
+    while i < n:
+        # Skip blank lines
+        if lines[i].strip() == "":
+            i += 1
+            continue
+
+        entry: dict = {"comments": [], "msgctxt": None, "msgid": None, "msgstr": ""}
+
+        # Collect comment lines
+        while i < n and (lines[i].startswith("#") or lines[i].strip() == ""):
+            if lines[i].startswith("#"):
+                entry["comments"].append(lines[i].rstrip("\r\n"))
+            i += 1
+
+        if i >= n:
+            break
+
+        # Optional msgctxt
+        if lines[i].lstrip().startswith("msgctxt"):
+            entry["msgctxt"], i = _read_po_string(lines, i, "msgctxt")
+
+        # msgid (required)
+        if i < n and lines[i].lstrip().startswith("msgid"):
+            entry["msgid"], i = _read_po_string(lines, i, "msgid")
+        else:
+            # Unexpected structure — skip ahead
+            i += 1
+            continue
+
+        # msgstr
+        if i < n and lines[i].lstrip().startswith("msgstr"):
+            entry["msgstr"], i = _read_po_string(lines, i, "msgstr")
+
+        if entry["msgid"]:  # skip the header entry (msgid "")
+            entries.append(entry)
+
+    return entries
+
+
+# ---------------------------------------------------------------------------
+# Robust line-by-line msgstr replacement  (THE KEY FIX)
+# ---------------------------------------------------------------------------
+
+def replace_msgstr(
+    content: str,
+    msgid: str,
+    msgctxt: str | None,
+    new_translation: str,
+    occurrence: int = 0,
+) -> tuple[str, bool]:
+    """
+    Replace the msgstr for the entry identified by (msgctxt, msgid).
+
+    `occurrence` (0-based) selects which duplicate to replace when the same
+    msgid appears more than once without a distinguishing msgctxt.
+
+    Works by scanning the file line-by-line, reconstructing the full
+    (possibly multi-line) msgid value, and comparing it as a plain string —
+    no regex on the content values, so special characters never cause
+    false negatives.
+
+    Returns (new_content, was_replaced).
+    """
+    lines = content.splitlines(keepends=True)
+    out: list[str] = []
+    i = 0
+    n = len(lines)
+    replaced = False
+    match_count = 0  # how many times we've seen this (msgctxt, msgid) pair
+
+    while i < n:
+        stripped = lines[i].rstrip("\r\n")
+
+        # ------------------------------------------------------------------ #
+        # Look for msgctxt (when the entry has one)                           #
+        # ------------------------------------------------------------------ #
+        if stripped.lstrip().startswith("msgctxt"):
+            ctx_val, next_i = _read_po_string(lines, i, "msgctxt")
+
+            if msgctxt is not None and ctx_val == msgctxt:
+                # Correct msgctxt found — copy it, then fall through to msgid check
+                out.extend(lines[i:next_i])
+                i = next_i
+                while i < n and lines[i].strip() == "":
+                    out.append(lines[i])
+                    i += 1
+                # fall through to msgid check below
+            else:
+                # Wrong / unexpected msgctxt — copy entire entry and skip
+                out.extend(lines[i:next_i])
+                i = next_i
+                # Copy the msgid + msgstr that follow so they are preserved
+                if i < n and lines[i].lstrip().startswith("msgid"):
+                    _, skip_i = _read_po_string(lines, i, "msgid")
+                    out.extend(lines[i:skip_i])
+                    i = skip_i
+                if i < n and lines[i].lstrip().startswith("msgstr"):
+                    _, skip_i = _read_po_string(lines, i, "msgstr")
+                    out.extend(lines[i:skip_i])
+                    i = skip_i
+                continue
+
+        # ------------------------------------------------------------------ #
+        # Look for msgid                                                       #
+        # ------------------------------------------------------------------ #
+        if i < n and lines[i].lstrip().startswith("msgid"):
+            id_val, next_i = _read_po_string(lines, i, "msgid")
+
+            if id_val != msgid:
+                # Not our msgid — copy and move on
+                out.extend(lines[i:next_i])
+                i = next_i
+                # Also skip msgstr so we don't re-enter msgctxt logic mid-entry
+                if i < n and lines[i].lstrip().startswith("msgstr"):
+                    _, skip_i = _read_po_string(lines, i, "msgstr")
+                    out.extend(lines[i:skip_i])
+                    i = skip_i
+                continue
+
+            # msgid matches — check if this is the occurrence we want
+            if match_count < occurrence:
+                # Not yet — copy verbatim and keep counting
+                out.extend(lines[i:next_i])
+                i = next_i
+                if i < n and lines[i].lstrip().startswith("msgstr"):
+                    _, skip_i = _read_po_string(lines, i, "msgstr")
+                    out.extend(lines[i:skip_i])
+                    i = skip_i
+                match_count += 1
+                continue
+
+            # *** Found the target occurrence ***
+            out.extend(lines[i:next_i])
+            i = next_i
+
+            # Skip existing msgstr lines (single or multi-line)
+            if i < n and lines[i].lstrip().startswith("msgstr"):
+                _, i = _read_po_string(lines, i, "msgstr")
+
+            # Write the new msgstr
+            escaped = _escape_po(new_translation)
+            out.append(f'msgstr "{escaped}"\n')
+            replaced = True
+            # Copy the rest of the file unchanged
+            out.extend(lines[i:])
+            break
+
+        # ------------------------------------------------------------------ #
+        # Default: copy line as-is                                            #
+        # ------------------------------------------------------------------ #
+        out.append(lines[i])
+        i += 1
+
+    return "".join(out), replaced
+
+
+# ---------------------------------------------------------------------------
+# Per-file translation
+# ---------------------------------------------------------------------------
+
+def translate_po_file(
+    model: str,
+    ollama_url: str,
+    po_path: str,
+    target_language: str,
+    overwrite_existing: bool = False,
+    delay: float = 0.0,
+) -> tuple[int, int]:
+    with open(po_path, "r", encoding="utf-8") as f:
+        content = f.read().lstrip("\ufeff")  # strip BOM
+
+    entries = parse_po_entries(content)
+    needs_translation = []
+    already_translated = 0
+    for e in entries:
+        if not e["msgid"]:
+            continue
+        if e["msgstr"].strip() and not overwrite_existing:
+            already_translated += 1
+            continue
+        needs_translation.append(e)
+
+    if already_translated:
+        print(f"  ⏭ Skipping {already_translated} already-translated entries")
+
+    if not needs_translation:
+        print(f"  ✓ Nothing to translate in {po_path}")
+        return 0, 0
+
+    total = len(needs_translation)
+    print(f"  Found {total} entries to translate in: {os.path.basename(po_path)}")
+
+    translated = 0
+    skipped = 0
+
+    # Track how many times each (msgctxt, msgid) pair has been written so far
+    # so we can pass the correct occurrence index to replace_msgstr.
+    occurrence_counter: dict[tuple, int] = {}
+
+    for idx, entry in enumerate(needs_translation):
+        msgid = entry["msgid"]
+        msgctxt = entry["msgctxt"]
+
+        occ_key = (msgctxt, msgid)
+        occurrence = occurrence_counter.get(occ_key, 0)
+
+        # Extract source-location hint from comments
+        context_hint = ""
+        for c in entry["comments"]:
+            if "SourceLocation:" in c:
+                context_hint = c.replace("#. SourceLocation:", "").strip()
+                break
+
+        print(f"    [{idx + 1}/{total}] {msgid!r} ... ", end="", flush=True)
+
+        try:
+            # ------------------------------------------------------------------
+            # Skip entries that are language-neutral (digits, symbols, etc.)
+            # and copy the msgid verbatim as the translation.
+            # ------------------------------------------------------------------
+            if is_untranslatable(msgid):
+                translation = msgid
+                print(f"[copy] {translation!r}")
+            else:
+                translation = translate_text(
+                    model, ollama_url, msgid, target_language, context_hint
+                )
+                # If the model returned nothing, fall back to the original text
+                if not translation.strip():
+                    translation = msgid
+                    print(f"[fallback] {translation!r}")
+                else:
+                    print(f"{translation!r}")
+
+            new_content, matched = replace_msgstr(
+                content, msgid, msgctxt, translation, occurrence=occurrence
+            )
+
+            if matched:
+                content = new_content
+                occurrence_counter[occ_key] = occurrence + 1
+                translated += 1
+            else:
+                print(f"      ⚠ Entry not found in file, skipping")
+                skipped += 1
+
+            if delay > 0:
+                time.sleep(delay)
+
+        except Exception as e:
+            print(f"ERROR — {e}")
+            skipped += 1
+
+    with open(po_path, "w", encoding="utf-8") as f:
+        f.write(content)
+
+    print(
+        f"  ✓ Written: {po_path}  "
+        f"(translated={translated}, skipped={skipped})"
+    )
+    return translated, skipped
+
+
+# ---------------------------------------------------------------------------
+# File discovery
+# ---------------------------------------------------------------------------
+
+def find_po_files(base_dir: str, languages: list[str]) -> dict[str, list[str]]:
+    result: dict[str, list[str]] = {}
+    for lang in languages:
+        lang_dir = os.path.join(base_dir, lang)
+        if not os.path.isdir(lang_dir):
+            print(f"  Warning: directory not found: {lang_dir}")
+            continue
+        po_files = [
+            os.path.join(root, f)
+            for root, _, files in os.walk(lang_dir)
+            for f in files
+            if f.endswith(".po")
+        ]
+        if po_files:
+            result[lang] = po_files
+        else:
+            print(f"  Warning: no .po files in {lang_dir}")
+    return result
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="AI .po translator via Ollama")
+    parser.add_argument(
+        "base_dir",
+        help="Folder containing de/, es/, fr/, ja/, ko/, ru/, zh-Hans/, zh-Hant/",
+    )
+    parser.add_argument(
+        "--model",
+        default=DEFAULT_MODEL,
+        help=f"Ollama model (default: {DEFAULT_MODEL})",
+    )
+    parser.add_argument(
+        "--ollama-url",
+        default=os.environ.get("OLLAMA_HOST", DEFAULT_OLLAMA_URL),
+        help=f"Ollama URL (default: {DEFAULT_OLLAMA_URL})",
+    )
+    parser.add_argument(
+        "--languages",
+        nargs="+",
+        default=SUPPORTED_LANGUAGES,
+        choices=SUPPORTED_LANGUAGES,
+    )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Re-translate already filled entries",
+    )
+    parser.add_argument(
+        "--delay",
+        type=float,
+        default=0.0,
+        help="Seconds between calls (default: 0)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="List entries without translating",
+    )
+    args = parser.parse_args()
+
+    if not os.path.isdir(args.base_dir):
+        print(f"Error: directory not found: {args.base_dir}")
+        sys.exit(1)
+
+    print("🌐 PO File AI Translator (Ollama)")
+    print(f"   Base dir  : {args.base_dir}")
+    print(f"   Model     : {args.model}")
+    print(f"   Ollama URL: {args.ollama_url}")
+    print(f"   Languages : {', '.join(args.languages)}")
+    print(f"   Overwrite : {args.overwrite}")
+    print(f"   Dry run   : {args.dry_run}")
+    print()
+
+    if not args.dry_run:
+        check_ollama(args.model, args.ollama_url)
+        print()
+
+    lang_files = find_po_files(args.base_dir, args.languages)
+    total_translated = total_skipped = 0
+
+    for lang, po_files in lang_files.items():
+        lang_name = LANGUAGE_NAMES.get(lang, lang)
+        print(f"📂 {lang} ({lang_name}) — {len(po_files)} file(s)")
+
+        for po_path in po_files:
+            if args.dry_run:
+                with open(po_path, "r", encoding="utf-8") as f:
+                    content = f.read()
+                entries = parse_po_entries(content)
+                empty = [e for e in entries if e["msgid"] and not e["msgstr"]]
+                rel = os.path.relpath(po_path, args.base_dir)
+                print(f"  {rel}: {len(empty)} empty / {len(entries)} total")
+                for e in empty[:5]:
+                    print(f"    - {e['msgid']!r}")
+                if len(empty) > 5:
+                    print(f"    ... and {len(empty) - 5} more")
+            else:
+                t, s = translate_po_file(
+                    args.model,
+                    args.ollama_url,
+                    po_path,
+                    lang,
+                    overwrite_existing=args.overwrite,
+                    delay=args.delay,
+                )
+                total_translated += t
+                total_skipped += s
+        print()
+
+    if not args.dry_run:
+        print(
+            f"✅ Done!  Translated: {total_translated}  |  "
+            f"Skipped/Failed: {total_skipped}"
+        )
+
+
+if __name__ == "__main__":
+    main()
